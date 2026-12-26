@@ -1,0 +1,20 @@
+.{
+    .name = .zig_jwks_oidc,
+    .version = "0.1.0",
+    .fingerprint = 0x2b2171a5d4ad70f7,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zig_jwt = .{
+            .url = "git+https://github.com/alogic0/zig-jwt.git#fd4e98bf83d6751ab84eb2946f96b7a101b83ed9",
+            .hash = "zig_jwt-1.5.12-w3q9SKt6BABuc8nOa0q1rUJGy27Z1WbQvln8XLZhMJnb",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        ".zigversion",
+        "src",
+        "README.md",
+        "LICENSE",
+    },
+}
