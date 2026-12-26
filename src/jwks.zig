@@ -3,6 +3,7 @@
 //! standard RFC 7519 / OIDC registered claim validation helpers.
 const std = @import("std");
 const jwt = @import("zig-jwt");
+const http_transport = @import("http_transport.zig");
 
 pub const default_cache_ttl_seconds: i64 = 10 * 60;
 pub const default_max_stale_seconds: i64 = 60 * 60;
@@ -28,12 +29,16 @@ pub const Config = struct {
     forced_refresh_cooldown_seconds: i64 = default_forced_refresh_cooldown_seconds,
     request_timeout_ms: u64 = default_request_timeout_ms,
     max_jwks_bytes: usize = default_max_jwks_bytes,
+    /// Optional custom HTTP transport (non-owning; context must outlive the verifier).
+    /// When null, uses bounded `std.http.Client` with `std.Io.Select` timeout enforcement.
+    transport: ?http_transport.Transport = null,
 
     /// Validates configuration for remote or lazy JWKS fetching (requires `jwks_url`).
     pub fn validate(self: Config) ConfigError!void {
         if (self.jwks_url.len == 0 or self.jwks_url.len > 2_048 or containsControl(self.jwks_url)) {
             return error.InvalidJwksUrl;
         }
+        try validateJwksUri(self.jwks_url);
         try self.validatePolicy();
     }
 
@@ -197,6 +202,7 @@ const OwnedConfig = struct {
     forced_refresh_cooldown_seconds: i64,
     request_timeout_ms: u64,
     max_jwks_bytes: usize,
+    transport: ?http_transport.Transport,
 
     fn init(allocator: std.mem.Allocator, config: Config, require_url: bool) (ConfigError || error{OutOfMemory})!OwnedConfig {
         if (require_url) {
@@ -212,6 +218,7 @@ const OwnedConfig = struct {
             .forced_refresh_cooldown_seconds = config.forced_refresh_cooldown_seconds,
             .request_timeout_ms = config.request_timeout_ms,
             .max_jwks_bytes = config.max_jwks_bytes,
+            .transport = config.transport,
         };
     }
 
@@ -375,10 +382,14 @@ pub const JwksVerifier = struct {
             allocator,
             io,
             &http,
+            owned.transport,
             owned.jwks_url,
             owned.request_timeout_ms,
             owned.max_jwks_bytes,
-        ) catch return error.KeySetUnavailable;
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.KeySetUnavailable,
+        };
         defer allocator.free(source);
         const keys = try KeySet.parse(allocator, source);
         return .{
@@ -503,10 +514,14 @@ pub const JwksVerifier = struct {
             self.allocator,
             self.io,
             &self.http,
+            self.config.transport,
             self.config.jwks_url,
             self.config.request_timeout_ms,
             self.config.max_jwks_bytes,
-        ) catch return error.KeySetUnavailable;
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.KeySetUnavailable,
+        };
         defer self.allocator.free(source);
         var replacement = try KeySet.parse(self.allocator, source);
         errdefer replacement.deinit();
@@ -742,14 +757,40 @@ pub fn containsControl(value: []const u8) bool {
     return false;
 }
 
+fn validateJwksUri(url: []const u8) ConfigError!void {
+    const uri = std.Uri.parse(url) catch return error.InvalidJwksUrl;
+    if (uri.host == null or uri.user != null or uri.password != null) {
+        return error.InvalidJwksUrl;
+    }
+    if (!std.mem.eql(u8, uri.scheme, "https") and !std.mem.eql(u8, uri.scheme, "http")) {
+        return error.InvalidJwksUrl;
+    }
+}
+
 fn fetchJwks(
     allocator: std.mem.Allocator,
     io: std.Io,
     client: *std.http.Client,
+    custom_transport: ?http_transport.Transport,
     url: []const u8,
     timeout_ms: u64,
     max_bytes: usize,
 ) ![]u8 {
+    if (custom_transport) |transport| {
+        try validateJwksUri(url);
+        var response = try transport.send(transport.context, allocator, io, .{
+            .method = .GET,
+            .url = url,
+            .headers = &.{},
+            .body = null,
+            .timeout_ms = timeout_ms,
+            .max_response_bytes = max_bytes,
+        });
+        errdefer response.deinit(allocator);
+        if (response.status != 200) return error.UnexpectedStatus;
+        if (response.body.len > max_bytes) return error.ResponseTooLarge;
+        return response.body;
+    }
     const Race = union(enum) {
         fetch: anyerror![]u8,
         timeout: void,
@@ -887,6 +928,18 @@ test "config validates JWKS URL, cache policy, and limits" {
         (Config{ .jwks_url = "https://issuer.example/\njwks" }).validate(),
     );
     try std.testing.expectError(
+        error.InvalidJwksUrl,
+        (Config{ .jwks_url = "ftp://issuer.example/jwks.json" }).validate(),
+    );
+    try std.testing.expectError(
+        error.InvalidJwksUrl,
+        (Config{ .jwks_url = "https://user:pass@issuer.example/jwks.json" }).validate(),
+    );
+    try std.testing.expectError(
+        error.InvalidJwksUrl,
+        (Config{ .jwks_url = "not-a-uri" }).validate(),
+    );
+    try std.testing.expectError(
         error.InvalidCachePolicy,
         (Config{ .jwks_url = valid.jwks_url, .cache_ttl_seconds = 10 }).validate(),
     );
@@ -984,7 +1037,7 @@ test "verifies RS256 signatures and enforces typ, alg, kid, and tampering checks
         verifier.verifySignatureAt(bad_typ, .{ .require_type = false }, now),
     );
 
-    // Wrong alg
+    // Wrong alg (HS256 and none)
     const wrong_alg = try testing.makeSignedTokenWithHeader(
         std.testing.allocator,
         .{ .typ = "JWT", .alg = "HS256", .kid = testing.default_kid },
@@ -994,6 +1047,17 @@ test "verifies RS256 signatures and enforces typ, alg, kid, and tampering checks
     try std.testing.expectError(
         error.UnsupportedAlgorithm,
         verifier.verifySignatureAt(wrong_alg, .{ .require_type = true }, now),
+    );
+
+    const none_alg = try testing.makeSignedTokenWithHeader(
+        std.testing.allocator,
+        .{ .typ = "JWT", .alg = "none", .kid = testing.default_kid },
+        claims,
+    );
+    defer std.testing.allocator.free(none_alg);
+    try std.testing.expectError(
+        error.UnsupportedAlgorithm,
+        verifier.verifySignatureAt(none_alg, .{ .require_type = true }, now),
     );
 
     // Missing and invalid kid

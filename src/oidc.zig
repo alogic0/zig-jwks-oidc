@@ -1,10 +1,12 @@
 //! Generic OAuth2 Authorization Code + PKCE (S256) + OpenID Connect ID-token client.
 const std = @import("std");
 const jwks = @import("jwks.zig");
+const http_transport = @import("http_transport.zig");
 
 pub const default_scope = "openid email";
 pub const default_nonce_purpose = "oidc-id-token-nonce";
 pub const google_nonce_purpose = "google-id-token-nonce";
+pub const microsoft_nonce_purpose = "microsoft-id-token-nonce";
 pub const default_token_timeout_ms: u64 = 8_000;
 pub const default_max_token_response_bytes: usize = 32 * 1024;
 pub const default_clock_skew_seconds: i64 = jwks.default_clock_skew_seconds;
@@ -13,6 +15,27 @@ pub const Endpoints = struct {
     authorization: []const u8,
     token: []const u8,
     jwks: []const u8,
+};
+
+pub const OwnedEndpoints = struct {
+    authorization: []u8,
+    token: []u8,
+    jwks: []u8,
+
+    pub fn asEndpoints(self: OwnedEndpoints) Endpoints {
+        return .{
+            .authorization = self.authorization,
+            .token = self.token,
+            .jwks = self.jwks,
+        };
+    }
+
+    pub fn deinit(self: *OwnedEndpoints, allocator: std.mem.Allocator) void {
+        allocator.free(self.authorization);
+        allocator.free(self.token);
+        allocator.free(self.jwks);
+        self.* = undefined;
+    }
 };
 
 pub const google_issuers: []const []const u8 = &.{
@@ -28,6 +51,82 @@ pub fn googleEndpoints() Endpoints {
     };
 }
 
+/// Returns Microsoft Entra ID (Azure AD / Outlook) `common` v2.0 OAuth2/OIDC endpoints.
+pub fn microsoftEndpoints() Endpoints {
+    return .{
+        .authorization = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+        .token = "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+        .jwks = "https://login.microsoftonline.com/common/discovery/v2.0/keys",
+    };
+}
+
+/// Validates a Microsoft Entra ID tenant identifier (e.g. `common`, `organizations`,
+/// `consumers`, a tenant GUID, or a verified domain name).
+/// Allows ASCII alphanumeric characters, `-`, and `.` up to 128 bytes while rejecting
+/// path separators, query/fragment/percent characters, `..`, leading/trailing `.`, and control bytes.
+pub fn isValidMicrosoftTenant(tenant: []const u8) bool {
+    if (tenant.len == 0 or tenant.len > 128) return false;
+    if (tenant[0] == '.' or tenant[tenant.len - 1] == '.') return false;
+    var prev_dot = false;
+    for (tenant) |ch| {
+        if (ch == '.') {
+            if (prev_dot) return false;
+            prev_dot = true;
+        } else if (std.ascii.isAlphanumeric(ch) or ch == '-') {
+            prev_dot = false;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Builds tenant-specific Microsoft Entra ID v2.0 OAuth2/OIDC endpoints.
+/// Caller owns the returned `OwnedEndpoints` and must call `deinit(allocator)`.
+pub fn microsoftTenantEndpoints(
+    allocator: std.mem.Allocator,
+    tenant_id: []const u8,
+) error{ InvalidTenant, OutOfMemory }!OwnedEndpoints {
+    if (!isValidMicrosoftTenant(tenant_id)) return error.InvalidTenant;
+    const authorization = try std.fmt.allocPrint(
+        allocator,
+        "https://login.microsoftonline.com/{s}/oauth2/v2.0/authorize",
+        .{tenant_id},
+    );
+    errdefer allocator.free(authorization);
+    const token = try std.fmt.allocPrint(
+        allocator,
+        "https://login.microsoftonline.com/{s}/oauth2/v2.0/token",
+        .{tenant_id},
+    );
+    errdefer allocator.free(token);
+    const jwks_url = try std.fmt.allocPrint(
+        allocator,
+        "https://login.microsoftonline.com/{s}/discovery/v2.0/keys",
+        .{tenant_id},
+    );
+    return .{
+        .authorization = authorization,
+        .token = token,
+        .jwks = jwks_url,
+    };
+}
+
+/// Builds the tenant-specific Microsoft Entra ID v2.0 issuer string
+/// (`https://login.microsoftonline.com/<tenant_id>/v2.0`).
+/// Caller owns the returned slice.
+pub fn microsoftTenantIssuer(
+    allocator: std.mem.Allocator,
+    tenant_id: []const u8,
+) error{ InvalidTenant, OutOfMemory }![]u8 {
+    if (!isValidMicrosoftTenant(tenant_id)) return error.InvalidTenant;
+    return std.fmt.allocPrint(
+        allocator,
+        "https://login.microsoftonline.com/{s}/v2.0",
+        .{tenant_id},
+    );
+}
+
 pub const ConfigError = error{
     InvalidClientId,
     InvalidClientSecret,
@@ -40,12 +139,18 @@ pub const ConfigError = error{
     InvalidCachePolicy,
     InvalidClockSkew,
     InvalidLimit,
+    InvalidTenant,
 };
 
 pub const Error = jwks.Error || error{
     InvalidState,
     InvalidCodeVerifier,
     InvalidAuthorizationCode,
+    InvalidRefreshToken,
+    InvalidScope,
+    InvalidPrompt,
+    InvalidAccessType,
+    InvalidLoginHint,
     TokenExchangeFailed,
     TokenExchangeRejected,
     TokenExchangeTimeout,
@@ -78,6 +183,9 @@ pub const Config = struct {
     jwks_forced_refresh_cooldown_seconds: i64 = jwks.default_forced_refresh_cooldown_seconds,
     jwks_request_timeout_ms: u64 = jwks.default_request_timeout_ms,
     jwks_max_bytes: usize = jwks.default_max_jwks_bytes,
+    /// Optional custom HTTP transport (non-owning; context must outlive the client).
+    /// Applied to both OAuth2 token requests and internal JWKS fetches.
+    transport: ?http_transport.Transport = null,
 
     pub fn validate(self: Config) ConfigError!void {
         if (self.client_id.len == 0 or self.client_id.len > 256 or
@@ -136,7 +244,38 @@ pub const Config = struct {
             .forced_refresh_cooldown_seconds = self.jwks_forced_refresh_cooldown_seconds,
             .request_timeout_ms = self.jwks_request_timeout_ms,
             .max_jwks_bytes = self.jwks_max_bytes,
+            .transport = self.transport,
         };
+    }
+};
+
+pub const AuthorizationUrlOptions = struct {
+    scope: ?[]const u8 = null,
+    access_type: ?[]const u8 = null,
+    prompt: ?[]const u8 = null,
+    login_hint: ?[]const u8 = null,
+    include_nonce: bool = true,
+};
+
+pub const RefreshOptions = struct {
+    scope: ?[]const u8 = null,
+};
+
+pub const TokenResponse = struct {
+    access_token: []u8,
+    token_type: []u8,
+    expires_in: ?i64 = null,
+    refresh_token: ?[]u8 = null,
+    scope: ?[]u8 = null,
+    id_token: ?[]u8 = null,
+
+    pub fn deinit(self: *TokenResponse, allocator: std.mem.Allocator) void {
+        allocator.free(self.access_token);
+        allocator.free(self.token_type);
+        if (self.refresh_token) |value| allocator.free(value);
+        if (self.scope) |value| allocator.free(value);
+        if (self.id_token) |value| allocator.free(value);
+        self.* = undefined;
     }
 };
 
@@ -150,6 +289,17 @@ pub const Identity = struct {
         allocator.free(self.issuer);
         allocator.free(self.subject);
         allocator.free(self.email);
+        self.* = undefined;
+    }
+};
+
+pub const CodeExchangeResult = struct {
+    tokens: TokenResponse,
+    identity: ?Identity = null,
+
+    pub fn deinit(self: *CodeExchangeResult, allocator: std.mem.Allocator) void {
+        self.tokens.deinit(allocator);
+        if (self.identity) |*id| id.deinit(allocator);
         self.* = undefined;
     }
 };
@@ -170,6 +320,7 @@ const OwnedConfig = struct {
     exp_clock_skew_seconds: i64,
     token_timeout_ms: u64,
     max_token_response_bytes: usize,
+    transport: ?http_transport.Transport,
 
     fn init(allocator: std.mem.Allocator, config: Config) (ConfigError || error{OutOfMemory})!OwnedConfig {
         try config.validate();
@@ -218,6 +369,7 @@ const OwnedConfig = struct {
             .exp_clock_skew_seconds = config.exp_clock_skew_seconds,
             .token_timeout_ms = config.token_timeout_ms,
             .max_token_response_bytes = config.max_token_response_bytes,
+            .transport = config.transport,
         };
     }
 
@@ -319,46 +471,137 @@ pub const OidcClient = struct {
         state: []const u8,
         verifier: []const u8,
     ) Error![]u8 {
+        return self.authorizationUrlWithOptions(allocator, state, verifier, .{});
+    }
+
+    /// Builds an OAuth2/OIDC authorization URL with PKCE S256 challenge and customizable
+    /// query options (`scope`, `prompt`, `access_type`, `login_hint`, `include_nonce`).
+    /// Caller owns the returned slice.
+    pub fn authorizationUrlWithOptions(
+        self: *const OidcClient,
+        allocator: std.mem.Allocator,
+        state: []const u8,
+        code_verifier: []const u8,
+        options: AuthorizationUrlOptions,
+    ) Error![]u8 {
         if (state.len == 0 or state.len > 512 or jwks.containsControl(state)) {
             return error.InvalidState;
         }
-        if (!isValidPkceVerifier(verifier)) return error.InvalidCodeVerifier;
+        if (!isValidPkceVerifier(code_verifier)) return error.InvalidCodeVerifier;
 
-        const challenge = pkceChallenge(verifier);
-        const expected_nonce = derivedNonce(self.config.nonce_purpose, verifier);
+        const scope = if (options.scope) |override| blk: {
+            if (override.len == 0 or override.len > 1_024 or jwks.containsControl(override)) {
+                return error.InvalidScope;
+            }
+            break :blk override;
+        } else self.config.scope;
 
-        if (self.config.prompt) |prompt| {
-            return std.fmt.allocPrint(
-                allocator,
-                "{s}?client_id={f}&redirect_uri={f}&response_type=code&scope={f}" ++
-                    "&state={f}&nonce={s}&code_challenge={s}&code_challenge_method=S256&prompt={f}",
-                .{
-                    self.config.authorization_endpoint,
-                    escapedComponent(self.config.client_id),
-                    escapedComponent(self.config.redirect_uri),
-                    escapedComponent(self.config.scope),
-                    escapedComponent(state),
-                    &expected_nonce,
-                    &challenge,
-                    escapedComponent(prompt),
-                },
-            );
+        const prompt: ?[]const u8 = if (options.prompt) |override| blk: {
+            if (override.len == 0 or override.len > 128 or jwks.containsControl(override)) {
+                return error.InvalidPrompt;
+            }
+            break :blk override;
+        } else self.config.prompt;
+
+        if (options.access_type) |access_type| {
+            if (access_type.len == 0 or access_type.len > 64 or jwks.containsControl(access_type)) {
+                return error.InvalidAccessType;
+            }
+        }
+        if (options.login_hint) |login_hint| {
+            if (login_hint.len == 0 or login_hint.len > 320 or jwks.containsControl(login_hint)) {
+                return error.InvalidLoginHint;
+            }
         }
 
-        return std.fmt.allocPrint(
+        const challenge = pkceChallenge(code_verifier);
+        var url = std.ArrayList(u8).empty;
+        errdefer url.deinit(allocator);
+
+        try url.print(
             allocator,
-            "{s}?client_id={f}&redirect_uri={f}&response_type=code&scope={f}" ++
-                "&state={f}&nonce={s}&code_challenge={s}&code_challenge_method=S256",
+            "{s}?client_id={f}&redirect_uri={f}&response_type=code&scope={f}&state={f}",
             .{
                 self.config.authorization_endpoint,
                 escapedComponent(self.config.client_id),
                 escapedComponent(self.config.redirect_uri),
-                escapedComponent(self.config.scope),
+                escapedComponent(scope),
                 escapedComponent(state),
-                &expected_nonce,
-                &challenge,
             },
         );
+        if (options.include_nonce) {
+            const expected_nonce = derivedNonce(self.config.nonce_purpose, code_verifier);
+            try url.print(allocator, "&nonce={s}", .{&expected_nonce});
+        }
+        try url.print(allocator, "&code_challenge={s}&code_challenge_method=S256", .{&challenge});
+        if (prompt) |value| {
+            try url.print(allocator, "&prompt={f}", .{escapedComponent(value)});
+        }
+        if (options.access_type) |value| {
+            try url.print(allocator, "&access_type={f}", .{escapedComponent(value)});
+        }
+        if (options.login_hint) |value| {
+            try url.print(allocator, "&login_hint={f}", .{escapedComponent(value)});
+        }
+
+        return url.toOwnedSlice(allocator);
+    }
+
+    /// Exchanges an authorization code with the token endpoint using PKCE `code_verifier`,
+    /// bounded response size, and timeout via `std.Io.Select` (or configured `transport`),
+    /// returning the full OAuth2 `TokenResponse` and optionally verifying `id_token` into `identity`.
+    /// Caller owns the returned `CodeExchangeResult` (call `result.deinit(allocator)`).
+    pub fn exchangeCodeTokens(
+        self: *OidcClient,
+        allocator: std.mem.Allocator,
+        code: []const u8,
+        code_verifier: []const u8,
+        verify_id_token: bool,
+    ) Error!CodeExchangeResult {
+        if (code.len == 0 or code.len > 4_096 or jwks.containsControl(code)) {
+            return error.InvalidAuthorizationCode;
+        }
+        if (!isValidPkceVerifier(code_verifier)) return error.InvalidCodeVerifier;
+
+        const body = try std.fmt.allocPrint(
+            allocator,
+            "grant_type=authorization_code&code={f}&client_id={f}&client_secret={f}" ++
+                "&redirect_uri={f}&code_verifier={s}",
+            .{
+                escapedComponent(code),
+                escapedComponent(self.config.client_id),
+                escapedComponent(self.config.client_secret),
+                escapedComponent(self.config.redirect_uri),
+                code_verifier,
+            },
+        );
+        defer allocator.free(body);
+
+        const response = try self.postTokenEndpoint(allocator, body);
+        defer allocator.free(response);
+
+        var tokens = try parseTokenResponse(allocator, response, !verify_id_token);
+        errdefer tokens.deinit(allocator);
+
+        if (!verify_id_token) {
+            return .{
+                .tokens = tokens,
+                .identity = null,
+            };
+        }
+
+        const raw_id_token = tokens.id_token orelse return error.InvalidTokenResponse;
+        const expected_nonce = derivedNonce(self.config.nonce_purpose, code_verifier);
+        const identity = try self.verifyIdTokenAt(
+            allocator,
+            raw_id_token,
+            &expected_nonce,
+            jwks.nowSeconds(self.io),
+        );
+        return .{
+            .tokens = tokens,
+            .identity = identity,
+        };
     }
 
     /// Exchanges an authorization code with the token endpoint using PKCE `code_verifier`,
@@ -370,49 +613,52 @@ pub const OidcClient = struct {
         code: []const u8,
         verifier: []const u8,
     ) Error!Identity {
-        if (code.len == 0 or code.len > 4_096 or jwks.containsControl(code)) {
-            return error.InvalidAuthorizationCode;
-        }
-        if (!isValidPkceVerifier(verifier)) return error.InvalidCodeVerifier;
+        var result = try self.exchangeCodeTokens(allocator, code, verifier, true);
+        const identity = result.identity orelse {
+            result.deinit(allocator);
+            return error.InvalidTokenResponse;
+        };
+        result.tokens.deinit(allocator);
+        return identity;
+    }
 
-        const body = try std.fmt.allocPrint(
+    /// Refreshes an OAuth2 access token using a `refresh_token` grant against `endpoints.token`.
+    /// Returns the parsed `TokenResponse` (including rotated `refresh_token` if returned by the provider).
+    /// Caller owns the returned `TokenResponse` (call `tokens.deinit(allocator)`).
+    pub fn refreshAccessToken(
+        self: *const OidcClient,
+        allocator: std.mem.Allocator,
+        refresh_token: []const u8,
+        options: RefreshOptions,
+    ) Error!TokenResponse {
+        if (refresh_token.len == 0 or refresh_token.len > 8_192 or jwks.containsControl(refresh_token)) {
+            return error.InvalidRefreshToken;
+        }
+        if (options.scope) |scope| {
+            if (scope.len == 0 or scope.len > 1_024 or jwks.containsControl(scope)) {
+                return error.InvalidScope;
+            }
+        }
+
+        var body = std.ArrayList(u8).empty;
+        defer body.deinit(allocator);
+        try body.print(
             allocator,
-            "grant_type=authorization_code&code={f}&client_id={f}&client_secret={f}" ++
-                "&redirect_uri={f}&code_verifier={s}",
+            "grant_type=refresh_token&refresh_token={f}&client_id={f}&client_secret={f}",
             .{
-                escapedComponent(code),
+                escapedComponent(refresh_token),
                 escapedComponent(self.config.client_id),
                 escapedComponent(self.config.client_secret),
-                escapedComponent(self.config.redirect_uri),
-                verifier,
             },
         );
-        defer allocator.free(body);
+        if (options.scope) |scope| {
+            try body.print(allocator, "&scope={f}", .{escapedComponent(scope)});
+        }
 
-        const response = try self.fetchTokenWithTimeout(allocator, body);
+        const response = try self.postTokenEndpoint(allocator, body.items);
         defer allocator.free(response);
 
-        const TokenResponse = struct {
-            id_token: []const u8,
-        };
-        const parsed = std.json.parseFromSlice(
-            TokenResponse,
-            allocator,
-            response,
-            .{ .ignore_unknown_fields = true },
-        ) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidTokenResponse,
-        };
-        defer parsed.deinit();
-
-        const expected_nonce = derivedNonce(self.config.nonce_purpose, verifier);
-        return self.verifyIdTokenAt(
-            allocator,
-            parsed.value.id_token,
-            &expected_nonce,
-            jwks.nowSeconds(self.io),
-        );
+        return parseTokenResponse(allocator, response, true);
     }
 
     /// Verifies an OIDC ID token using the real clock.
@@ -508,6 +754,40 @@ pub const OidcClient = struct {
             .email = owned_email,
             .email_verified = email_verified,
         };
+    }
+
+    fn postTokenEndpoint(
+        self: *const OidcClient,
+        allocator: std.mem.Allocator,
+        body: []u8,
+    ) Error![]u8 {
+        if (self.config.transport) |transport| {
+            validateUrl(self.config.token_endpoint, false) catch return error.TokenExchangeFailed;
+            const headers: []const std.http.Header = &.{
+                .{ .name = "Content-Type", .value = "application/x-www-form-urlencoded" },
+                .{ .name = "Accept", .value = "application/json" },
+            };
+            var response = transport.send(transport.context, allocator, self.io, .{
+                .method = .POST,
+                .url = self.config.token_endpoint,
+                .headers = headers,
+                .body = body,
+                .timeout_ms = self.config.token_timeout_ms,
+                .max_response_bytes = self.config.max_token_response_bytes,
+            }) catch |err| return mapTransportError(err);
+            errdefer response.deinit(allocator);
+            if (response.status >= 400 and response.status < 500) {
+                return error.TokenExchangeRejected;
+            }
+            if (response.status != 200) {
+                return error.TokenExchangeFailed;
+            }
+            if (response.body.len > self.config.max_token_response_bytes) {
+                return error.ResponseTooLarge;
+            }
+            return response.body;
+        }
+        return self.fetchTokenWithTimeout(allocator, body);
     }
 
     fn fetchTokenWithTimeout(
@@ -635,6 +915,99 @@ fn escapedComponent(raw: []const u8) std.fmt.Alt(std.Uri.Component, std.Uri.Comp
     return std.fmt.alt(std.Uri.Component{ .raw = raw }, .formatEscaped);
 }
 
+fn mapTransportError(err: anyerror) Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Timeout, error.TimedOut, error.TokenExchangeTimeout => error.TokenExchangeTimeout,
+        error.ResponseTooLarge => error.ResponseTooLarge,
+        error.TokenExchangeRejected => error.TokenExchangeRejected,
+        else => error.TokenExchangeFailed,
+    };
+}
+
+fn parseTokenResponse(
+    allocator: std.mem.Allocator,
+    raw_json: []const u8,
+    require_access_token: bool,
+) Error!TokenResponse {
+    const parsed = std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        raw_json,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidTokenResponse,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidTokenResponse;
+    const obj = parsed.value.object;
+
+    const raw_access_token = try parseOptionalTokenString(obj, "access_token", 16_384, false);
+    if (require_access_token and raw_access_token == null) {
+        return error.InvalidTokenResponse;
+    }
+    const raw_token_type = try parseOptionalTokenString(obj, "token_type", 64, false);
+    const raw_refresh_token = try parseOptionalTokenString(obj, "refresh_token", 16_384, false);
+    const raw_scope = try parseOptionalTokenString(obj, "scope", 4_096, true);
+    const raw_id_token = try parseOptionalTokenString(obj, "id_token", jwks.max_token_bytes, false);
+
+    var expires_in: ?i64 = null;
+    if (obj.get("expires_in")) |val| {
+        switch (val) {
+            .null => {},
+            .integer => |n| {
+                if (n < 0) return error.InvalidTokenResponse;
+                expires_in = n;
+            },
+            else => return error.InvalidTokenResponse,
+        }
+    }
+
+    const access_token = try allocator.dupe(u8, raw_access_token orelse "");
+    errdefer allocator.free(access_token);
+
+    const default_token_type: []const u8 = if (raw_access_token != null) "Bearer" else "";
+    const token_type = try allocator.dupe(u8, raw_token_type orelse default_token_type);
+    errdefer allocator.free(token_type);
+
+    const refresh_token = if (raw_refresh_token) |v| try allocator.dupe(u8, v) else null;
+    errdefer if (refresh_token) |v| allocator.free(v);
+
+    const scope = if (raw_scope) |v| try allocator.dupe(u8, v) else null;
+    errdefer if (scope) |v| allocator.free(v);
+
+    const id_token = if (raw_id_token) |v| try allocator.dupe(u8, v) else null;
+
+    return .{
+        .access_token = access_token,
+        .token_type = token_type,
+        .expires_in = expires_in,
+        .refresh_token = refresh_token,
+        .scope = scope,
+        .id_token = id_token,
+    };
+}
+
+fn parseOptionalTokenString(
+    obj: std.json.ObjectMap,
+    key: []const u8,
+    max_len: usize,
+    allow_empty: bool,
+) Error!?[]const u8 {
+    const value = obj.get(key) orelse return null;
+    switch (value) {
+        .null => return null,
+        .string => |text| {
+            if ((!allow_empty and text.len == 0) or text.len > max_len or jwks.containsControl(text)) {
+                return error.InvalidTokenResponse;
+            }
+            return text;
+        },
+        else => return error.InvalidTokenResponse,
+    }
+}
+
 fn fetchTokenOnce(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -655,8 +1028,12 @@ fn fetchTokenOnce(
     defer req.deinit();
     try req.sendBodyComplete(body);
     var res = try req.receiveHead(&.{});
-    if (res.head.status != .ok or res.head.content_encoding != .identity) {
+    const status_code = @backingInt(res.head.status);
+    if (status_code >= 400 and status_code < 500) {
         return error.TokenExchangeRejected;
+    }
+    if (res.head.status != .ok or res.head.content_encoding != .identity) {
+        return error.TokenExchangeFailed;
     }
     if (res.head.content_length) |length| {
         if (length > max_bytes) return error.ResponseTooLarge;
@@ -956,4 +1333,179 @@ test "verifyIdToken binds signature, issuer, audience, azp, time, nonce, sub, an
             ),
         }
     }
+}
+
+test "authorizationUrlWithOptions supports custom scope, prompt, access_type, login_hint, and nonce toggle" {
+    const allocator = std.testing.allocator;
+    var client = try OidcClient.initWithJwks(
+        allocator,
+        std.testing.io,
+        .{
+            .client_id = "web-client",
+            .client_secret = "secret",
+            .redirect_uri = "https://app.example.test/callback",
+            .endpoints = googleEndpoints(),
+            .issuers = google_issuers,
+            .nonce_purpose = google_nonce_purpose,
+        },
+        jwks.testing.jwks,
+        2_000_000_000,
+    );
+    defer client.deinit();
+
+    const state = try randomToken(std.testing.io);
+    const verifier = try randomToken(std.testing.io);
+
+    // Default options produce identical output to authorizationUrl
+    const default_url = try client.authorizationUrl(allocator, &state, &verifier);
+    defer allocator.free(default_url);
+    const opt_default_url = try client.authorizationUrlWithOptions(allocator, &state, &verifier, .{});
+    defer allocator.free(opt_default_url);
+    try std.testing.expectEqualStrings(default_url, opt_default_url);
+
+    // Custom options with nonce omitted (e.g. pure OAuth2 API flow)
+    const custom_url = try client.authorizationUrlWithOptions(allocator, &state, &verifier, .{
+        .scope = "https://www.googleapis.com/auth/calendar.events offline_access",
+        .access_type = "offline",
+        .prompt = "consent",
+        .login_hint = "agent+1@agency.example",
+        .include_nonce = false,
+    });
+    defer allocator.free(custom_url);
+
+    const expected_challenge = pkceChallenge(&verifier);
+    try std.testing.expect(std.mem.indexOf(u8, custom_url, "&nonce=") == null);
+    try std.testing.expect(std.mem.indexOf(u8, custom_url, &expected_challenge) != null);
+    try std.testing.expect(std.mem.indexOf(u8, custom_url, "code_challenge_method=S256") != null);
+    try std.testing.expect(std.mem.indexOf(u8, custom_url, "&prompt=consent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, custom_url, "&access_type=offline") != null);
+    try std.testing.expect(std.mem.indexOf(u8, custom_url, "&login_hint=agent%2B1%40agency.example") != null);
+    try std.testing.expect(std.mem.indexOf(u8, custom_url, "calendar.events%20offline_access") != null);
+
+    // Rejects invalid / empty / control-char options
+    try std.testing.expectError(
+        error.InvalidScope,
+        client.authorizationUrlWithOptions(allocator, &state, &verifier, .{ .scope = "" }),
+    );
+    try std.testing.expectError(
+        error.InvalidScope,
+        client.authorizationUrlWithOptions(allocator, &state, &verifier, .{ .scope = "openid\r\n" }),
+    );
+    try std.testing.expectError(
+        error.InvalidPrompt,
+        client.authorizationUrlWithOptions(allocator, &state, &verifier, .{ .prompt = "" }),
+    );
+    try std.testing.expectError(
+        error.InvalidPrompt,
+        client.authorizationUrlWithOptions(allocator, &state, &verifier, .{ .prompt = "consent\n" }),
+    );
+    try std.testing.expectError(
+        error.InvalidAccessType,
+        client.authorizationUrlWithOptions(allocator, &state, &verifier, .{ .access_type = "" }),
+    );
+    try std.testing.expectError(
+        error.InvalidAccessType,
+        client.authorizationUrlWithOptions(allocator, &state, &verifier, .{ .access_type = "offline\x00" }),
+    );
+    try std.testing.expectError(
+        error.InvalidLoginHint,
+        client.authorizationUrlWithOptions(allocator, &state, &verifier, .{ .login_hint = "" }),
+    );
+    try std.testing.expectError(
+        error.InvalidLoginHint,
+        client.authorizationUrlWithOptions(allocator, &state, &verifier, .{ .login_hint = "a\nb@x.com" }),
+    );
+}
+
+test "Microsoft Entra ID presets and tenant validation reject traversal and injection" {
+    const allocator = std.testing.allocator;
+
+    const common = microsoftEndpoints();
+    try std.testing.expectEqualStrings(
+        "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+        common.authorization,
+    );
+    try std.testing.expectEqualStrings(
+        "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+        common.token,
+    );
+    try std.testing.expectEqualStrings(
+        "https://login.microsoftonline.com/common/discovery/v2.0/keys",
+        common.jwks,
+    );
+    try validateUrl(common.authorization, false);
+    try validateUrl(common.token, false);
+    try validateUrl(common.jwks, false);
+
+    // Distinct nonce domain separation
+    const n_google = derivedNonce(google_nonce_purpose, "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+    const n_ms = derivedNonce(microsoft_nonce_purpose, "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+    try std.testing.expect(!std.mem.eql(u8, &n_google, &n_ms));
+
+    for ([_][]const u8{
+        "common",
+        "organizations",
+        "consumers",
+        "9188040d-6c67-4c5b-b112-36a304b66dad",
+        "contoso.onmicrosoft.com",
+    }) |valid_tenant| {
+        try std.testing.expect(isValidMicrosoftTenant(valid_tenant));
+    }
+
+    const too_long: [129]u8 = @splat('a');
+    for ([_][]const u8{
+        "",
+        &too_long,
+        ".",
+        "..",
+        ".contoso.com",
+        "contoso.com.",
+        "contoso..com",
+        "tenant/evil",
+        "tenant\\evil",
+        "tenant?foo=bar",
+        "tenant#frag",
+        "tenant%2fother",
+        "tenant\nnewline",
+        "tenant\r\ncrlf",
+        "tenant space",
+        "tenant@evil.com",
+    }) |bad_tenant| {
+        try std.testing.expect(!isValidMicrosoftTenant(bad_tenant));
+        try std.testing.expectError(
+            error.InvalidTenant,
+            microsoftTenantEndpoints(allocator, bad_tenant),
+        );
+        try std.testing.expectError(
+            error.InvalidTenant,
+            microsoftTenantIssuer(allocator, bad_tenant),
+        );
+    }
+
+    const tid = "9188040d-6c67-4c5b-b112-36a304b66dad";
+    var owned = try microsoftTenantEndpoints(allocator, tid);
+    defer owned.deinit(allocator);
+    const endpoints = owned.asEndpoints();
+    try std.testing.expectEqualStrings(
+        "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/oauth2/v2.0/authorize",
+        endpoints.authorization,
+    );
+    try std.testing.expectEqualStrings(
+        "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/oauth2/v2.0/token",
+        endpoints.token,
+    );
+    try std.testing.expectEqualStrings(
+        "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/discovery/v2.0/keys",
+        endpoints.jwks,
+    );
+    try validateUrl(endpoints.authorization, false);
+    try validateUrl(endpoints.token, false);
+    try validateUrl(endpoints.jwks, false);
+
+    const issuer = try microsoftTenantIssuer(allocator, tid);
+    defer allocator.free(issuer);
+    try std.testing.expectEqualStrings(
+        "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0",
+        issuer,
+    );
 }

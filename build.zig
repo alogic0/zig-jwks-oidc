@@ -12,6 +12,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = false,
         .imports = &.{
             .{ .name = "zig-jwt", .module = jwt_dep.module("zig-jwt") },
         },
@@ -26,6 +27,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/tests.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = false,
             .imports = &.{
                 .{ .name = "jwks_oidc", .module = jwks_oidc },
             },
